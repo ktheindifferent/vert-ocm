@@ -404,6 +404,8 @@ func ParseVerthashMinerDeviceCfg(cfg string) map[int]VerthashMinerDeviceConfig {
 		}
 
 		if isGettingDeviceInfo && strings.Contains(line, "#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#") {
+			// Save the last device before exiting
+			allDeviceCFG[deviceCFG.DeviceIndex] = deviceCFG
 			isGettingDeviceInfo = false
 		}
 	}

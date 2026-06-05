@@ -2,6 +2,8 @@ package backend
 
 import (
 	"path/filepath"
+	"sync"
+	"time"
 
 	"github.com/tidwall/buntdb"
 
@@ -32,6 +34,9 @@ type Backend struct {
 	prerequisiteInstall chan bool
 	alreadyRunning      bool
 	p2poolNodeSelected  bool
+	isDonating          bool
+	donationMutex       sync.RWMutex
+	stopDonation        chan bool
 }
 
 func NewBackend(alreadyRunning bool) (*Backend, error) {
@@ -45,8 +50,10 @@ func NewBackend(alreadyRunning bool) (*Backend, error) {
 		stopMonitoring:      make(chan bool),
 		stopUpdate:          make(chan bool),
 		prerequisiteInstall: make(chan bool),
+		stopDonation:        make(chan bool),
 		minerBinaries:       []*miners.BinaryRunner{},
 		rapidFailures:       []*miners.BinaryRunner{},
+		isDonating:          false,
 	}
 
 	if alreadyRunning {
@@ -70,8 +77,13 @@ func (m *Backend) WailsInit(runtime *wails.Runtime) error {
 	// Save runtime
 	m.runtime = runtime
 
-	go m.PrerequisiteProxyLoop()
-	go m.UpdateLoop()
+	// Give the WebView time to fully initialize before starting background goroutines
+	// This prevents race conditions in the Wails event system on macOS
+	go func() {
+		time.Sleep(500 * time.Millisecond)
+		go m.PrerequisiteProxyLoop()
+		go m.UpdateLoop()
+	}()
 
 	return nil
 }

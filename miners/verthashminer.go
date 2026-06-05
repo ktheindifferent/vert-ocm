@@ -97,9 +97,12 @@ func (l *VerthashMinerImpl) Configure(args BinaryArguments) error {
 
 	for scanner.Scan() {
 		line := scanner.Text()
-		if strings.HasPrefix(line, "#") {
+
+		// Reset skip at the start of each line, unless we're in a special section
+		if !strings.HasPrefix(line, "<Connection") && !strings.HasPrefix(line, "<Global") && !strings.HasPrefix(line, "<CL_Device") && !strings.HasPrefix(line, "<CU_Device") {
 			skip = false
 		}
+
 		if strings.HasPrefix(line, "<Connection") {
 			_, err = out.WriteString(fmt.Sprintf("<Connection Url = \"%s\"\n\tUsername = \"%s\"\n\tPassword = \"%s\"\n\tAlgorithm = \"Verthash\">\n\n", args.StratumUrl, args.StratumUsername, args.StratumPassword))
 			if err != nil {
@@ -126,20 +129,31 @@ func (l *VerthashMinerImpl) Configure(args BinaryArguments) error {
 			insideDeviceBlock = false
 			parsedDevices = util.ParseVerthashMinerDeviceCfg(deviceBlockStr)
 			logging.Debug("Exiting device block")
-			logging.Debug(parsedDevices[0])
+			logging.Debugf("Parsed devices: %+v", parsedDevices)
 			deviceBlockStr = ""
 		}
 
 		if strings.HasPrefix(line, "<CL_Device") {
 			words := strings.SplitAfter(line, " ")
+			logging.Debugf("CL_Device line: %s, words: %v", line, words)
 			thisDeviceIndexNumber, _ := strconv.Atoi(strings.Trim(words[3], "\""))
+			logging.Debugf("Device index: %d", thisDeviceIndexNumber)
 
 			if device, ok := parsedDevices[thisDeviceIndexNumber]; ok {
+				logging.Debugf("Device %d info: Name='%s', Platform='%s'", thisDeviceIndexNumber, device.Name, device.Platform)
 				if strings.Contains(device.Platform, "Intel") && !args.EnableIntegrated {
 					logging.Debug("Intel disabled.")
 					skip = true
 				}
+				// Skip AMD/Radeon discrete GPUs from OpenCL - VerthashMiner will use Metal for them
+				if strings.Contains(device.Name, "AMD") || strings.Contains(device.Name, "Radeon") {
+					logging.Debugf("Skipping OpenCL for discrete GPU %s - will use Metal instead", device.Name)
+					skip = true
+				}
+			} else {
+				logging.Debugf("Device %d not found in parsedDevices map", thisDeviceIndexNumber)
 			}
+			logging.Debugf("Skip flag is now: %v", skip)
 		}
 
 		if !skip {

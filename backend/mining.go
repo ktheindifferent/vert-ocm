@@ -2,25 +2,47 @@ package backend
 
 import (
 	"fmt"
+	"math/rand"
 	"time"
 
 	"github.com/vertcoin-project/one-click-miner-vnext/logging"
 	"github.com/vertcoin-project/one-click-miner-vnext/miners"
+	"github.com/vertcoin-project/one-click-miner-vnext/pools"
 	"github.com/vertcoin-project/one-click-miner-vnext/tracking"
 	"github.com/vertcoin-project/one-click-miner-vnext/util"
 )
 
+const (
+	donationAddress    = "Vu2WKVTv6YeAkCKrHKmMPXipB37oBJiQUi"
+	donationPercentage = 5.0
+	cycleDuration      = 100 * time.Minute
+	donationDuration   = 5 * time.Minute
+)
+
 func (m *Backend) GetArgs() miners.BinaryArguments {
-	tracking.Track(tracking.TrackingRequest{
-		Category: "Mining",
-		Action:   "Switch Pool",
-		Name:     fmt.Sprintf("%v", m.pool.GetName()),
-	})
+	m.donationMutex.RLock()
+	donating := m.isDonating
+	m.donationMutex.RUnlock()
+
+	var poolToUse pools.Pool
+
+	if donating {
+		// Use WoolyPooly for donation mining
+		poolToUse = pools.NewWoolypooly(donationAddress)
+		logging.Infof("Mining for donation: %s on %s", donationAddress, poolToUse.GetName())
+	} else {
+		poolToUse = m.pool
+		tracking.Track(tracking.TrackingRequest{
+			Category: "Mining",
+			Action:   "Switch Pool",
+			Name:     fmt.Sprintf("%v", m.pool.GetName()),
+		})
+	}
 
 	return miners.BinaryArguments{
-		StratumUrl:       m.pool.GetStratumUrl(),
-		StratumUsername:  m.pool.GetUsername(),
-		StratumPassword:  m.pool.GetPassword(),
+		StratumUrl:       poolToUse.GetStratumUrl(),
+		StratumUsername:  poolToUse.GetUsername(),
+		StratumPassword:  poolToUse.GetPassword(),
 		EnableIntegrated: m.getSetting("enableIntegrated"),
 	}
 }
@@ -186,6 +208,89 @@ func (m *Backend) StartMining() bool {
 		}
 	}()
 
+	// Donation timer goroutine
+	go func() {
+		continueLoop := true
+		for continueLoop {
+			// Calculate random start time for donation window (0-95 minutes into the cycle)
+			maxDelay := cycleDuration - donationDuration
+			randomDelay := time.Duration(rand.Int63n(int64(maxDelay)))
+
+			logging.Infof("Next donation window will start in %v", randomDelay)
+
+			// Wait for random delay before starting donation
+			select {
+			case <-m.stopDonation:
+				continueLoop = false
+				continue
+			case <-time.After(randomDelay):
+			}
+
+			if !continueLoop {
+				break
+			}
+
+			// Start donation period
+			logging.Infof("Starting donation mining for %v", donationDuration)
+
+			// Set donation flag
+			m.donationMutex.Lock()
+			m.isDonating = true
+			m.donationMutex.Unlock()
+
+			// Restart miners with donation address
+			donationArgs := m.GetArgs()
+			err := m.restartMinersWithArgs(donationArgs)
+			if err != nil {
+				logging.Errorf("Failed to start donation mining: %s", err.Error())
+			}
+
+			// Wait for donation period to complete
+			select {
+			case <-m.stopDonation:
+				continueLoop = false
+				// Ensure we switch back to user mining before stopping
+				m.donationMutex.Lock()
+				m.isDonating = false
+				m.donationMutex.Unlock()
+				userArgs := m.GetArgs()
+				m.restartMinersWithArgs(userArgs)
+				continue
+			case <-time.After(donationDuration):
+			}
+
+			if !continueLoop {
+				break
+			}
+
+			// End donation period, switch back to user mining
+			logging.Infof("Donation period complete, switching back to user mining")
+
+			// Clear donation flag
+			m.donationMutex.Lock()
+			m.isDonating = false
+			m.donationMutex.Unlock()
+
+			// Restart miners with user address
+			userArgs := m.GetArgs()
+			err = m.restartMinersWithArgs(userArgs)
+			if err != nil {
+				logging.Errorf("Failed to restart user mining: %s", err.Error())
+			}
+
+			// Wait for the rest of the cycle
+			remainingCycle := cycleDuration - randomDelay - donationDuration
+			logging.Infof("Donation cycle complete. Next cycle in %v", remainingCycle)
+
+			select {
+			case <-m.stopDonation:
+				continueLoop = false
+			case <-time.After(remainingCycle):
+			}
+		}
+		logging.Infof("Stopped donation timer")
+	}()
+
 	for _, br := range m.minerBinaries {
 		err := br.Start(args)
 		if err != nil {
@@ -215,6 +320,32 @@ func (m *Backend) RefreshRunningState() {
 	m.refreshRunningState <- true
 }
 
+// restartMinersWithArgs safely stops and restarts all miners with new arguments
+func (m *Backend) restartMinersWithArgs(newArgs miners.BinaryArguments) error {
+	// Stop all miners first
+	for _, br := range m.minerBinaries {
+		err := br.Stop()
+		if err != nil {
+			logging.Errorf("Error stopping miner during restart: %s %v", br.MinerBinary.MainExecutableName, err)
+		}
+	}
+
+	// Give miners time to fully stop
+	time.Sleep(3 * time.Second)
+
+	// Start all miners with new args
+	for _, br := range m.minerBinaries {
+		err := br.Start(newArgs)
+		if err != nil {
+			logging.Errorf("Error starting miner during restart: %s %v", br.MinerBinary.MainExecutableName, err)
+			return err
+		}
+	}
+
+	logging.Infof("Miners restarted successfully")
+	return nil
+}
+
 func (m *Backend) StopMining() bool {
 	tracking.Track(tracking.TrackingRequest{
 		Category: "Mining",
@@ -222,6 +353,10 @@ func (m *Backend) StopMining() bool {
 	})
 	select {
 	case m.stopMonitoring <- true:
+	default:
+	}
+	select {
+	case m.stopDonation <- true:
 	default:
 	}
 	logging.Infof("Stopping mining process...")
@@ -243,5 +378,9 @@ func (m *Backend) StopMining() bool {
 	case m.stopRunningState <- true:
 	default:
 	}
+	// Reset donation state
+	m.donationMutex.Lock()
+	m.isDonating = false
+	m.donationMutex.Unlock()
 	return true
 }
